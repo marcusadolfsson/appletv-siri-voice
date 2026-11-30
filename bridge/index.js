@@ -112,6 +112,19 @@ function pushPcm(chunk) {
   }
 }
 
+/**
+ * Free an utterance's Opus encoder. opusscript mallocs its buffers inside a
+ * fixed emscripten heap and only `delete()` returns them; dropping the object
+ * leaks them. After ~120 utterances the leaked pointers walk off the end of the
+ * heap and every encode throws "offset is out of bounds" — Siri opens, hears
+ * nothing, until the bridge is restarted.
+ */
+function freeEncoder(s) {
+  if (!s.encoder) return;
+  try { s.encoder.delete(); } catch (e) { log('[siri] encoder free failed:', e.message); }
+  s.encoder = null;
+}
+
 class PcmSiriAudioProducer {
   constructor(frameHandler) {
     this.frameHandler = frameHandler;
@@ -120,6 +133,7 @@ class PcmSiriAudioProducer {
   startAudioProduction(selected) {
     if (!session) { log('[siri] audio session opened with no utterance in flight'); return; }
     log(`[siri] session opened for ${session.target}; tvOS asked for`, JSON.stringify(selected));
+    freeEncoder(session);
     session.encoder = new OpusScript(16000, 1, OpusScript.Application.VOIP);
     session.frames = 0;
     session.handler = this.frameHandler;
@@ -130,7 +144,7 @@ class PcmSiriAudioProducer {
     if (session) {
       log(`[siri] session closed after ${session.frames} frames (${session.frames * FRAME_MS} ms)`);
       session.handler = null;
-      session.encoder = null;
+      freeEncoder(session);
       session.pending = Buffer.alloc(0);
     }
   }
@@ -431,6 +445,7 @@ const server = http.createServer(async (req, res) => {
         setTimeout(() => {
           try { rc.releaseButton(ButtonType.SIRI); } catch (e) { /* already released */ }
           log(`[siri] released after ${bytes} bytes (~${Math.round(bytes / 32)} ms)`);
+          if (session) freeEncoder(session);
           session = null;   // lock freed only here, so the next caller cannot overlap
         }, 250);
       };
@@ -463,6 +478,7 @@ const server = http.createServer(async (req, res) => {
           clearInterval(iv);
           setTimeout(() => {
             try { rc.releaseButton(ButtonType.SIRI); } catch (e) { /* already released */ }
+            if (session) freeEncoder(session);
             session = null;
           }, 250);
           return;
